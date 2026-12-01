@@ -140,4 +140,4 @@ MIT — см. [LICENSE](LICENSE).
 
 ---
 
-English version: [README.md](README.md)
+English version: [README.EN.md](README.EN.md)
