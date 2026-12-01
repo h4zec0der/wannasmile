@@ -15,7 +15,7 @@
 
 namespace fs = std::filesystem;
 
-static const wchar_t* kVersion = L"wannasmile 1.0";
+static const wchar_t* kVersion = L"wannasmile 1.0.1";
 
 static void out(const std::wstring& text)
 {
@@ -30,11 +30,6 @@ static void out(const std::wstring& text)
     std::fwrite(utf8.data(), 1, utf8.size(), stdout);
 }
 
-static void out(const std::string& text)
-{
-    out(std::wstring(text.begin(), text.end()));
-}
-
 static void line(const std::wstring& text = L"")
 {
     out(text + L"\n");
@@ -42,8 +37,7 @@ static void line(const std::wstring& text = L"")
 
 static std::vector<std::wstring> kProcessNames = {
     L"@wanadecryptor@.exe", L"tasksche.exe",
-    L"taskdl.exe", L"taskse.exe", L"taskhsvc.exe", L"tor.exe",
-    L"wcry.exe", L"mssecsvc.exe", L"diskpart.exe"
+    L"taskdl.exe", L"taskse.exe", L"wcry.exe", L"mssecsvc.exe"
 };
 
 static std::vector<std::wstring> kFileNames = {
@@ -97,14 +91,19 @@ static int killProcesses(bool apply)
             continue;
         wchar_t path[MAX_PATH] = { 0 };
         if (GetModuleFileNameExW(proc, nullptr, path, MAX_PATH)) {
-            std::wstring name = fs::path(path).filename().wstring();
+            std::wstring full = path;
+            std::wstring name = fs::path(full).filename().wstring();
+            bool match = false;
             for (const std::wstring& bad : kProcessNames) {
-                if (sameName(name, bad)) {
-                    out(L"  process   " + name + L" (pid " + std::to_wstring(ids[i]) + L")\n");
-                    if (apply && TerminateProcess(proc, 1))
-                        killed++;
-                    break;
-                }
+                if (sameName(name, bad))
+                    match = true;
+            }
+            if (sameName(name, L"tor.exe") || sameName(name, L"taskhsvc.exe"))
+                match = lower(full).find(L"taskdata") != std::wstring::npos;
+            if (match) {
+                out(L"  process   " + full + L" (pid " + std::to_wstring(ids[i]) + L")\n");
+                if (apply && TerminateProcess(proc, 1))
+                    killed++;
             }
         }
         CloseHandle(proc);
@@ -363,14 +362,31 @@ static void scanShallow(const fs::path& dir, ScanResult& into)
     }
 }
 
+static DWORD g_fermatStart = 0;
+
+static void reportFermatProgress(uint64_t done, uint64_t total)
+{
+    DWORD elapsed = GetTickCount() - g_fermatStart;
+    wchar_t line[160];
+    swprintf(line, 160, L"    checked %llu of %llu iterations, %lu s",
+             (unsigned long long)done, (unsigned long long)total,
+             (unsigned long)elapsed / 1000);
+    out(std::wstring(line) + L"\n");
+}
+
 static bool recoverKey(const ScanResult& scan, const std::string& memdumpPath, uint64_t maxIter, RsaKey& key)
 {
     for (const fs::path& dky : scan.dky) {
-        std::ifstream in(dky, std::ios::binary);
+        std::ifstream in;
+        openRead(in, dky);
         std::vector<unsigned char> blob((std::istreambuf_iterator<char>(in)),
                                        std::istreambuf_iterator<char>());
         RsaKey candidate;
         if (parsePrivateBlob(blob, candidate) && candidate.valid()) {
+            if (!scan.encrypted.empty() && !keyFitsAny(scan.encrypted, candidate)) {
+                line(L"[!] " + dky.wstring() + L" does not belong to these files, skipping");
+                continue;
+            }
             key = candidate;
             key.source = "00000000.dky";
             line(L"[+] private key loaded from " + dky.wstring());
@@ -383,7 +399,8 @@ static bool recoverKey(const ScanResult& scan, const std::string& memdumpPath, u
         Big want;
         bool haveWant = false;
         if (!scan.pky.empty()) {
-            std::ifstream in(scan.pky.front(), std::ios::binary);
+            std::ifstream in;
+            openRead(in, scan.pky.front());
             std::vector<unsigned char> blob((std::istreambuf_iterator<char>(in)),
                                            std::istreambuf_iterator<char>());
             Big e;
@@ -399,7 +416,8 @@ static bool recoverKey(const ScanResult& scan, const std::string& memdumpPath, u
     }
 
     for (const fs::path& pky : scan.pky) {
-        std::ifstream in(pky, std::ios::binary);
+        std::ifstream in;
+        openRead(in, pky);
         std::vector<unsigned char> blob((std::istreambuf_iterator<char>(in)),
                                        std::istreambuf_iterator<char>());
         Big n, e;
@@ -410,14 +428,27 @@ static bool recoverKey(const ScanResult& scan, const std::string& memdumpPath, u
         line(L"[*] trying Fermat factorisation, this takes a moment");
 
         DWORD started = GetTickCount();
+        g_fermatStart = started;
         Big p, q;
-        if (fermatFactor(n, maxIter, p, q) && makeKeyFromPrimes(p, q, e, key)) {
-            key.source = "fermat factorisation of 00000000.pky";
-            DWORD spent = GetTickCount() - started;
-            line(L"[+] key recovered in " + std::to_wstring(spent) + L" ms");
-            return true;
+        if (fermatFactor(n, maxIter, p, q, reportFermatProgress)) {
+            RsaKey candidate;
+            if (makeKeyFromPrimes(p, q, e, candidate)) {
+                if (!scan.encrypted.empty() && !keyFitsAny(scan.encrypted, candidate)) {
+                    line(L"[!] " + pky.wstring() + L" does not belong to these files, skipping");
+                    continue;
+                }
+                key = candidate;
+                key.source = "fermat factorisation of 00000000.pky";
+                DWORD spent = GetTickCount() - started;
+                line(L"[+] key recovered in " + std::to_wstring(spent) + L" ms");
+                return true;
+            }
         }
-        line(L"[-] factoring failed: the key was made by a modern Windows build");
+        line(L"[-] factoring failed within the iteration budget.");
+        line(L"    The key pair was not produced by the vulnerable CryptoAPI, so the");
+        line(L"    public key alone is not enough. Options:");
+        line(L"    1) run again with --max-iter 20000000 for a longer search");
+        line(L"    2) take a memory image before rebooting and use --memdump");
     }
     return false;
 }
@@ -441,7 +472,7 @@ static void usage()
     line(L"    --clean            remove malware after recovery without asking");
     line(L"    --dry-run          only list what cleanup would delete");
     line(L"    --force            keep output even if the file type is not recognised");
-    line(L"    --max-iter <n>     Fermat iteration limit (default 20000000)");
+    line(L"    --max-iter <n>     Fermat iteration limit (default 4000000)");
     line(L"    --help");
     line(L"");
     line(L"  tip: you can drag a folder or a .WNCRY file onto the exe");
@@ -459,7 +490,7 @@ int wmain(int argc, wchar_t** argv)
     bool clean = false;
     bool dryRun = false;
     bool force = false;
-    uint64_t maxIter = 20000000;
+    uint64_t maxIter = 4000000;
 
     for (int i = 1; i < argc; i++) {
         std::wstring arg = argv[i];
@@ -582,8 +613,11 @@ int wmain(int argc, wchar_t** argv)
         if (result.ok) {
             okCount++;
             restoredBytes += result.bytes;
+            std::wstring note;
+            if (result.partial)
+                note = L"  (partial, the container was truncated)";
             line(L"  OK    " + name + L"  ->  " + std::wstring(result.kind.begin(), result.kind.end()) +
-                 L" [" + std::wstring(result.mode.begin(), result.mode.end()) + L"]");
+                 L" [" + std::wstring(result.mode.begin(), result.mode.end()) + L"]" + note);
         } else {
             line(L"  FAIL  " + name + L"  (" + std::wstring(result.reason.begin(), result.reason.end()) + L")");
         }

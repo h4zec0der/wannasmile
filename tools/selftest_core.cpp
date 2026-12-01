@@ -89,6 +89,148 @@ int main(int argc, char** argv)
         check("modInverse(65537, phi) * 65537 == 1", Big::cmp(prod, Big(1)) == 0);
     }
 
+    std::printf("\n[12] private key blob layout (00000000.dky)\n");
+    {
+        Big n = Big::fromHex("aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd"
+                             "aaaaaaaabbbbbbbbccccccccddddddddaaaaaaaabbbbbbbbccccccccdddddddd");
+        Big p = Big::fromHex("1111111122222222333333334444444411111111222222223333333344444444");
+        Big q = Big::fromHex("5555555566666666777777778888888855555555666666667777777788888888");
+        Big d = Big::fromHex("deadbeefcafebabe0123456789abcdef");
+
+        unsigned bits = 2048;
+        size_t full = bits / 8, half = full / 2;
+        std::vector<unsigned char> blob;
+        blob.push_back(7);
+        blob.push_back(2);
+        blob.push_back(0);
+        blob.push_back(0);
+        blob.push_back(0x00);
+        blob.push_back(0xa4);
+        blob.push_back(0);
+        blob.push_back(0);
+        blob.push_back('R');
+        blob.push_back('S');
+        blob.push_back('A');
+        blob.push_back('2');
+        for (int i = 0; i < 4; i++)
+            blob.push_back((unsigned char)((bits >> (8 * i)) & 0xff));
+        blob.push_back(1);
+        blob.push_back(0);
+        blob.push_back(1);
+        blob.push_back(0);
+
+        auto append = [&](const Big& v, size_t len) {
+            std::vector<unsigned char> bytes = v.toBytes(len, true);
+            blob.insert(blob.end(), bytes.begin(), bytes.end());
+        };
+        append(n, full);
+        append(p, half);
+        append(q, half);
+        append(Big::fromHex("0d0d0d0d"), half);
+        append(Big::fromHex("0e0e0e0e"), half);
+        append(Big::fromHex("0f0f0f0f"), half);
+        append(d, full);
+
+        RsaKey parsed;
+        bool ok = parsePrivateBlob(blob, parsed);
+        check("blob parses", ok);
+        check("n parsed correctly", Big::cmp(parsed.n, n) == 0);
+        check("p parsed correctly", Big::cmp(parsed.p, p) == 0);
+        check("q parsed correctly", Big::cmp(parsed.q, q) == 0);
+        check("d parsed correctly", Big::cmp(parsed.d, d) == 0, parsed.d.toHex());
+
+        Big pSmall = Big::fromHex("cf91540c27756991a0931ed42ecdcc0a62d74145ddd4a05422bfb8e0931719fd");
+        Big qSmall = Big::fromHex("863ba5e4a3e8f4698a955f72f531835b76f3e181e37e5d8a16d95469d575bbf5");
+        RsaKey small;
+        bool built = makeKeyFromPrimes(pSmall, qSmall, Big(65537), small);
+        check("512-bit key from primes validates", built && small.valid());
+    }
+
+
+    std::printf("\n[13] arithmetic at awkward bit lengths\n");
+    {
+        static const size_t sizes[] = { 255, 256, 257, 1023, 1024, 2048, 4096 };
+        bool allDiv = true;
+        bool allInv = true;
+        for (size_t bits : sizes) {
+            Big m = Big::shiftLeft(Big(1), bits - 1);
+            m = Big::addSmall(m, 1);
+            for (int i = 0; i < 40; i++)
+                m = Big::addSmall(m, Big::mod(Big::mul(m, m), Big(1000)).isZero() ? 7 : 11);
+            m = Big::addSmall(m, 1);
+
+            Big x = Big::mul(m, Big(123456789));
+            x = Big::addSmall(x, 4242);
+            Big q2, r2;
+            Big::divmod(x, m, q2, r2);
+            if (Big::cmp(q2, Big(123456789)) != 0 || Big::cmp(r2, Big(4242)) != 0)
+                allDiv = false;
+
+            Big a(65537);
+            Big inv;
+            try {
+                inv = Big::modInverse(a, m);
+            } catch (const std::exception&) {
+                allInv = false;
+                continue;
+            }
+            if (Big::cmp(Big::mod(Big::mul(a, inv), m), Big(1)) != 0)
+                allInv = false;
+        }
+        check("divmod remainder at 255..4096 bits", allDiv);
+        check("modInverse at 255..4096 bits", allInv);
+    }
+
+    std::printf("\n[14] 2048-bit key unwraps a per-file AES key\n");
+    {
+        Big p = Big::fromHex("c83a177683146747b8280b5853a554a0359efd57fbee704a38fab4e67ffe02d0"
+                             "f7c84c937fc51cf4d33704134a7beb5a0502437d8d5b3f7cca34caeb8141dfb6"
+                             "42563f431bb8f4c15f6b72b4a404e12c9dd775a4308ee55f02c6b5d338aaa06c"
+                             "d2d8678304a1749e5c5a26696801a79bfb30f7d1dfb3328c2de6a3e477b0b597");
+        Big q = Big::fromHex("d976f9f487156bacb73bb85f0c0d71136c62becf89899cde4e05032524975ef4"
+                             "81d80d3587041592c7b06a55d040ba3dcad3fcba2c47fb5f47430bf6b263f374"
+                             "eb3d8a189b8a52d0d4777e82aedf7dfc315ff452bde78943d25be579dc88a602"
+                             "e7ad6177dfceaf8e40d6ae44290efea24df672d77515a0e85f657bba1631932f");
+        RsaKey key;
+        bool built = makeKeyFromPrimes(p, q, Big(65537), key);
+        check("2048-bit key built", built);
+        check("modulus is 2048 bits", key.n.bitLength() == 2048, std::to_string(key.n.bitLength()));
+
+        const size_t k = 256;
+        unsigned char aesKey[16];
+        for (int i = 0; i < 16; i++)
+            aesKey[i] = (unsigned char)(0x40 + i * 7);
+
+        std::vector<unsigned char> message;
+        message.push_back(0);
+        message.push_back(2);
+        for (size_t i = 0; i < k - 3 - 16; i++)
+            message.push_back((unsigned char)(1 + (i * 37) % 255));
+        message.push_back(0);
+        message.insert(message.end(), aesKey, aesKey + 16);
+
+        Big value = Big::fromBytes(message.data(), message.size(), true);
+        Big encrypted = Big::powMod(value, Big(65537), key.n);
+        std::vector<unsigned char> blob = encrypted.toBytes(k, true);
+
+        Big cipherValue = Big::fromBytes(blob.data(), blob.size(), true);
+        Big opened = Big::powMod(cipherValue, key.d, key.n);
+        std::vector<unsigned char> plain = opened.toBytes(k, true);
+        bool structure = plain.size() == k && plain[0] == 0 && plain[1] == 2;
+        size_t separator = 2;
+        while (separator < plain.size() && plain[separator] != 0)
+            separator++;
+        bool payload = separator + 17 == plain.size() &&
+                       std::memcmp(plain.data() + separator + 1, aesKey, 16) == 0;
+        check("PKCS#1 v1.5 structure after RSA unwrap", structure && separator > 8);
+        check("AES key recovered from a 2048-bit blob", payload);
+
+        Big wrongD(65537);
+        std::vector<unsigned char> broken = Big::powMod(cipherValue, wrongD, key.n).toBytes(k, true);
+        check("a wrong exponent produces no key material",
+              !(broken.size() == k && broken[0] == 0 && broken[1] == 2));
+    }
+
     if (argc < 4) {
         std::printf("\n[4] dataset tests skipped (no paths given)\n");
         std::printf("%s\n", failures ? "SOME TESTS FAILED" : "ALL CORE TESTS PASSED");
@@ -131,7 +273,8 @@ int main(int argc, char** argv)
     fs::create_directories(outDir);
     for (const fs::path& file : scan.encrypted) {
         DecryptOutcome out = decryptFile(file, key, outDir, fs::path(), false);
-        std::string name = originalName(file.filename().string());
+        std::wstring wideName = originalName(file.filename().wstring());
+        std::string name(wideName.begin(), wideName.end());
         fs::path ref = expected / name;
         if (!out.ok) {
             check(name, false, out.reason);

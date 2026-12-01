@@ -237,9 +237,11 @@ void Big::divmod(const Big& a, const Big& b, Big& q, Big& r)
     q.trim();
 
     std::vector<uint32_t> rr(un.begin(), un.begin() + n);
-    for (size_t i = 0; i + 1 < rr.size(); i++)
-        rr[i] = (rr[i] >> shift) | (rr[i + 1] << (32 - shift));
-    rr[n - 1] >>= shift;
+    if (shift) {
+        for (size_t i = 0; i + 1 < rr.size(); i++)
+            rr[i] = (rr[i] >> shift) | (rr[i + 1] << (32 - shift));
+        rr[n - 1] >>= shift;
+    }
     r.w = rr;
     r.trim();
 }

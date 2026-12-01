@@ -8,7 +8,7 @@ Drop a folder or a `.WNCRY` file onto the exe — it finds the key, decrypts eve
 and offers to clean up what is left.
 
 ```
-  wannasmile 1.0
+  wannasmile 1.0.1
   WannaCry (WanaCrypt0r 2.0) data recovery and cleanup
   for your own machine and your own files only
 
@@ -75,7 +75,7 @@ wannasmile.exe <folder-or-file> [options]
   --clean            remove the malware without asking
   --dry-run          only list what cleanup would delete
   --force            keep output even when the file type is not recognised
-  --max-iter <n>     Fermat iteration limit (default 20000000)
+  --max-iter <n>     Fermat iteration limit (default 4000000)
   --help
 ```
 
@@ -106,16 +106,32 @@ build_win7.bat                 MinGW-w64 or MSVC on Windows
 cmake -B build && cmake --build build
 ```
 
-Cross-compiling from Linux:
+Cross-compiling from Linux (the `res` step adds the icon and the version info shown in the
+file properties; drop it and you still get a working exe):
 
 ```
+i686-w64-mingw32-windres -Ires -ires/resource.rc -ores/resource_x86.o
 i686-w64-mingw32-g++ -std=c++17 -O2 -municode -static -static-libgcc -static-libstdc++ \
   -o wannasmile_x86.exe src/main.cpp src/aes.cpp src/bigint.cpp src/recover.cpp \
-  -lpsapi -ladvapi32 -luser32
+  res/resource_x86.o -lpsapi -ladvapi32 -luser32
 ```
 
 AES, RSA, PKCS#1 v1.5 and the CAPI blob parser are implemented from scratch, so the binary
 links only against `kernel32`, `advapi32` and `user32` — no runtime redistributable needed.
+
+## Project layout
+
+```
+src/bigint.{h,cpp}   2048-bit arithmetic: multiply, division, modexp, isqrt, modular inverse
+src/aes.{h,cpp}      AES-128 decryption (CBC / ECB)
+src/recover.{h,cpp}  CAPI blobs, Fermat factorisation, memory carving, container parsing
+src/main.cpp         console interface, drag and drop, Windows cleanup
+tools/selftest_core.cpp  FIPS-197 vector and full-chain regression test
+tools/fermat_probe.py    standalone check whether a 00000000.pky key is weak
+tools/matrix_test.py     end-to-end scenario matrix (10 cases, 25 checks) against the real exe
+tools/make-testfiles.ps1 test data generator for VM runs
+res/                 icon and VERSIONINFO resource
+```
 
 ## Tests
 
@@ -145,4 +161,4 @@ MIT — see [LICENSE](LICENSE).
 
 ---
 
-Русская версия: [README.md](README.md)
+Русская версия: [README.ru.md](README.ru.md)

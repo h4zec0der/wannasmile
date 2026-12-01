@@ -9,6 +9,24 @@
 
 namespace fs = std::filesystem;
 
+void openRead(std::ifstream& in, const fs::path& path)
+{
+#ifdef _WIN32
+    in.open(path.wstring().c_str(), std::ios::binary);
+#else
+    in.open(path.string().c_str(), std::ios::binary);
+#endif
+}
+
+void openWrite(std::ofstream& out, const fs::path& path)
+{
+#ifdef _WIN32
+    out.open(path.wstring().c_str(), std::ios::binary);
+#else
+    out.open(path.string().c_str(), std::ios::binary);
+#endif
+}
+
 namespace {
 
 const char kWncMagic[8] = { 'W', 'A', 'N', 'A', 'C', 'R', 'Y', '!' };
@@ -18,44 +36,48 @@ uint32_t readLe32(const unsigned char* p)
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-std::vector<unsigned char> readFile(const fs::path& p, size_t limit)
+std::wstring lowerCopy(std::wstring s)
 {
-    std::ifstream in(p, std::ios::binary);
-    std::vector<unsigned char> data;
-    if (!in)
-        return data;
-    in.seekg(0, std::ios::end);
-    std::streamoff size = in.tellg();
-    in.seekg(0, std::ios::beg);
-    if (size <= 0)
-        return data;
-    size_t want = (size_t)size;
-    if (limit && want > limit)
-        want = limit;
-    data.resize(want);
-    in.read((char*)data.data(), (std::streamsize)want);
-    data.resize((size_t)in.gcount());
-    return data;
-}
-
-std::string lowerCopy(std::string s)
-{
-    for (char& c : s)
-        if (c >= 'A' && c <= 'Z')
-            c = (char)(c - 'A' + 'a');
+    for (wchar_t& c : s)
+        c = (wchar_t)towlower(c);
     return s;
 }
 
-bool looksPrintable(const std::vector<unsigned char>& data)
+std::vector<unsigned char> stripPadding(const std::vector<unsigned char>& data)
 {
-    if (data.empty())
-        return false;
-    size_t good = 0;
-    for (unsigned char c : data) {
-        if ((c >= 0x20 && c <= 0x7e) || c == '\r' || c == '\n' || c == '\t' || c >= 0x80)
-            good++;
+    if (data.size() < 16)
+        return data;
+    size_t pad = data.back();
+    if (pad >= 1 && pad <= 16 && data.size() >= pad) {
+        bool consistent = true;
+        for (size_t i = 0; i < pad; i++) {
+            if (data[data.size() - 1 - i] != pad)
+                consistent = false;
+        }
+        if (consistent)
+            return std::vector<unsigned char>(data.begin(), data.end() - pad);
     }
-    return good * 100 >= data.size() * 97;
+    return data;
+}
+
+bool looksLikeText(const std::vector<unsigned char>& data)
+{
+    std::vector<unsigned char> body = stripPadding(data);
+    if (body.size() < 8)
+        return false;
+
+    size_t printable = 0;
+    size_t control = 0;
+    for (unsigned char c : body) {
+        if (c == '\r' || c == '\n' || c == '\t' || (c >= 0x20 && c <= 0x7e) || c >= 0x80)
+            printable++;
+        else
+            control++;
+    }
+
+    if (control * 100 > body.size() * 5)
+        return false;
+    return printable * 100 >= body.size() * 92;
 }
 
 struct Marker {
@@ -122,7 +144,7 @@ int sniffScore(const std::vector<unsigned char>& head, std::string& kind, bool& 
             return 80;
         }
     }
-    if (looksPrintable(head)) {
+    if (looksLikeText(head)) {
         kind = "text";
         trailer = false;
         return 70;
@@ -189,9 +211,9 @@ bool pkcs1Unpad(const std::vector<unsigned char>& block, std::vector<unsigned ch
     return !out.empty();
 }
 
-std::vector<std::vector<unsigned char>> aesCandidates(const RsaKey& key, const std::vector<unsigned char>& keyBlob)
+std::vector<AesCandidate> aesCandidates(const RsaKey& key, const std::vector<unsigned char>& keyBlob)
 {
-    std::vector<std::vector<unsigned char>> out;
+    std::vector<AesCandidate> out;
     for (int order = 0; order < 2; order++) {
         bool le = order == 1;
         std::vector<unsigned char> block = rsaDecryptRaw(keyBlob, key, le);
@@ -200,26 +222,28 @@ std::vector<std::vector<unsigned char>> aesCandidates(const RsaKey& key, const s
 
         std::vector<unsigned char> msg;
         if (pkcs1Unpad(block, msg)) {
-            if (msg.size() == 16 || msg.size() == 24 || msg.size() == 32) {
-                out.push_back(msg);
+            if (msg.size() == 16) {
+                out.push_back(AesCandidate{ msg, true });
+            } else if (msg.size() == 24 || msg.size() == 32) {
+                out.push_back(AesCandidate{ std::vector<unsigned char>(msg.begin(), msg.begin() + 16), false });
             } else if (msg.size() > 16) {
-                out.push_back(std::vector<unsigned char>(msg.end() - 16, msg.end()));
-                out.push_back(std::vector<unsigned char>(msg.begin(), msg.begin() + 16));
+                out.push_back(AesCandidate{ std::vector<unsigned char>(msg.end() - 16, msg.end()), false });
+                out.push_back(AesCandidate{ std::vector<unsigned char>(msg.begin(), msg.begin() + 16), false });
             }
         }
         if (block.size() >= 16) {
-            out.push_back(std::vector<unsigned char>(block.end() - 16, block.end()));
-            out.push_back(std::vector<unsigned char>(block.begin(), block.begin() + 16));
+            out.push_back(AesCandidate{ std::vector<unsigned char>(block.end() - 16, block.end()), false });
+            out.push_back(AesCandidate{ std::vector<unsigned char>(block.begin(), block.begin() + 16), false });
         }
         if (block.size() >= 32)
-            out.push_back(std::vector<unsigned char>(block.begin() + 16, block.begin() + 32));
+            out.push_back(AesCandidate{ std::vector<unsigned char>(block.begin() + 16, block.begin() + 32), false });
     }
 
-    std::vector<std::vector<unsigned char>> uniq;
+    std::vector<AesCandidate> uniq;
     for (auto& k : out) {
         bool seen = false;
         for (auto& u : uniq)
-            if (u == k)
+            if (u.key == k.key)
                 seen = true;
         if (!seen)
             uniq.push_back(k);
@@ -227,11 +251,14 @@ std::vector<std::vector<unsigned char>> aesCandidates(const RsaKey& key, const s
     return uniq;
 }
 
-void decryptBlocks(const std::vector<unsigned char>& aesKey, unsigned char* data, size_t len, bool cbc)
+void decryptBlocks(const std::vector<unsigned char>& aesKey, unsigned char* data, size_t len,
+                   bool cbc, const unsigned char* iv = nullptr)
 {
     Aes128 aes;
     aes.setKey(aesKey.data());
     unsigned char prev[16] = { 0 };
+    if (iv)
+        std::memcpy(prev, iv, 16);
     unsigned char out[16];
     for (size_t off = 0; off + 16 <= len; off += 16) {
         unsigned char cur[16];
@@ -260,7 +287,8 @@ bool readHeader(const fs::path& file, Header& h)
     if (ec)
         return false;
 
-    std::ifstream in(file, std::ios::binary);
+    std::ifstream in;
+    openRead(in, file);
     if (!in)
         return false;
     unsigned char head[12];
@@ -288,18 +316,16 @@ bool readHeader(const fs::path& file, Header& h)
 
 bool RsaKey::valid() const
 {
-    if (n.isZero() || d.isZero())
+    if (n.isZero() || d.isZero() || e.isZero())
         return false;
-    if (!p.isZero() && !q.isZero()) {
-        if (Big::cmp(Big::mul(p, q), n) != 0)
-            return false;
-        Big phi = Big::mul(Big::subSmall(p, 1), Big::subSmall(q, 1));
-        Big ed = Big::mul(e, d);
-        return Big::cmp(Big::mod(ed, phi), Big(1)) == 0;
-    }
-    Big probe(0x12345678);
-    Big check = Big::powMod(Big::powMod(probe, e, n), d, n);
-    return Big::cmp(check, Big::mod(probe, n)) == 0;
+    if (!p.isZero() && !q.isZero() && Big::cmp(Big::mul(p, q), n) != 0)
+        return false;
+
+    Big probe(0x1234567);
+    if (Big::cmp(probe, n) >= 0)
+        return false;
+    Big back = Big::powMod(Big::powMod(probe, e, n), d, n);
+    return Big::cmp(back, probe) == 0;
 }
 
 int RsaKey::bits() const
@@ -389,7 +415,34 @@ bool makeKeyFromPrimes(const Big& p, const Big& q, const Big& e, RsaKey& key)
     return key.valid();
 }
 
-bool fermatFactor(const Big& n, uint64_t maxIter, Big& p, Big& q)
+static uint32_t powModSmall(uint32_t base, uint32_t exp, uint32_t mod)
+{
+    uint32_t acc = 1;
+    base %= mod;
+    while (exp) {
+        if (exp & 1)
+            acc = (uint32_t)((uint64_t)acc * base % mod);
+        base = (uint32_t)((uint64_t)base * base % mod);
+        exp >>= 1;
+    }
+    return acc;
+}
+
+static bool couldBeSquare(const Big& value)
+{
+    static const uint32_t primes[] = { 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53 };
+    for (uint32_t prime : primes) {
+        uint32_t residue = value.modSmall(prime);
+        if (residue == 0)
+            continue;
+        if (powModSmall(residue, (prime - 1) / 2, prime) != 1)
+            return false;
+    }
+    return true;
+}
+
+bool fermatFactor(const Big& n, uint64_t maxIter, Big& p, Big& q,
+                  void (*progress)(uint64_t, uint64_t))
 {
     if (n.isZero())
         return false;
@@ -403,37 +456,35 @@ bool fermatFactor(const Big& n, uint64_t maxIter, Big& p, Big& q)
     if (Big::cmp(Big::mul(a, a), n) < 0)
         a = Big::addSmall(a, 1);
 
-    Big b2 = Big::sub(Big::mul(a, a), n);
-    Big b = Big::isqrt(b2);
+    Big gap = Big::sub(Big::mul(a, a), n);
 
     for (uint64_t i = 0; i < maxIter; i++) {
-        if (Big::cmp(Big::mul(b, b), b2) == 0) {
-            Big cand = Big::add(a, b);
-            Big other = Big::sub(a, b);
-            if (!other.isZero() && Big::cmp(Big::mul(cand, other), n) == 0) {
-                p = cand;
-                q = other;
-                return true;
+        if (couldBeSquare(gap)) {
+            Big root = Big::isqrt(gap);
+            if (Big::cmp(Big::mul(root, root), gap) == 0) {
+                Big high = Big::add(a, root);
+                Big low = Big::sub(a, root);
+                if (!low.isZero() && Big::cmp(Big::mul(high, low), n) == 0) {
+                    p = high;
+                    q = low;
+                    return true;
+                }
             }
         }
 
-        b2 = Big::add(b2, Big::add(Big::shiftLeft(a, 1), Big(1)));
+        gap = Big::add(gap, Big::add(Big::shiftLeft(a, 1), Big(1)));
         a = Big::addSmall(a, 1);
 
-        for (;;) {
-            Big next = Big::addSmall(b, 1);
-            if (Big::cmp(Big::mul(next, next), b2) <= 0)
-                b = next;
-            else
-                break;
-        }
+        if (progress && (i + 1) % 250000 == 0)
+            progress(i + 1, maxIter);
     }
     return false;
 }
 
 bool carvePrivateKey(const fs::path& dump, const Big* wantN, RsaKey& key, std::string& where)
 {
-    std::ifstream in(dump, std::ios::binary);
+    std::ifstream in;
+    openRead(in, dump);
     if (!in)
         return false;
 
@@ -459,7 +510,7 @@ bool carvePrivateKey(const fs::path& dump, const Big* wantN, RsaKey& key, std::s
             if (avail < 64)
                 continue;
 
-            std::vector<unsigned char> slice(buf.begin() + start, buf.begin() + start + std::min<size_t>(avail, 4096));
+            std::vector<unsigned char> slice(buf.begin() + start, buf.begin() + start + std::min<size_t>(avail, 8192));
             RsaKey candidate;
             if (!parsePrivateBlob(slice, candidate))
                 continue;
@@ -482,22 +533,57 @@ bool carvePrivateKey(const fs::path& dump, const Big* wantN, RsaKey& key, std::s
     return false;
 }
 
+bool keyFitsAny(const std::vector<fs::path>& files, const RsaKey& key)
+{
+    size_t checked = 0;
+    for (const fs::path& file : files) {
+        if (checked++ >= 4)
+            break;
+        Header header;
+        if (!readHeader(file, header))
+            continue;
+        for (const AesCandidate& candidate : aesCandidates(key, header.keyBlob)) {
+            if (candidate.verified)
+                return true;
+        }
+    }
+    return false;
+}
+
+bool hasEncryptedSuffix(const fs::path& file)
+{
+    std::wstring low = file.filename().wstring();
+    for (wchar_t& c : low)
+        c = (wchar_t)towlower(c);
+    const wchar_t* suffixes[] = { L".wncryt", L".wncry", L".wcry" };
+    for (const wchar_t* s : suffixes) {
+        size_t len = wcslen(s);
+        if (low.size() > len && low.compare(low.size() - len, len, s) == 0)
+            return true;
+    }
+    return false;
+}
+
 bool isWannacryFile(const fs::path& file)
 {
     Header h;
-    return readHeader(file, h);
+    if (readHeader(file, h))
+        return true;
+    return hasEncryptedSuffix(file);
 }
 
-std::string originalName(const std::string& name)
+std::wstring originalName(const std::wstring& name)
 {
-    std::string low = lowerCopy(name);
-    const char* suffixes[] = { ".wncryt", ".wncry", ".wcry" };
-    for (const char* s : suffixes) {
-        size_t len = std::strlen(s);
+    std::wstring low = name;
+    for (wchar_t& c : low)
+        c = (wchar_t)towlower(c);
+    const wchar_t* suffixes[] = { L".wncryt", L".wncry", L".wcry" };
+    for (const wchar_t* s : suffixes) {
+        size_t len = wcslen(s);
         if (low.size() > len && low.compare(low.size() - len, len, s) == 0)
             return name.substr(0, name.size() - len);
     }
-    return name + ".decrypted";
+    return name + L".decrypted";
 }
 
 ScanResult scanTree(const fs::path& root)
@@ -524,13 +610,17 @@ ScanResult scanTree(const fs::path& root)
             continue;
 
         fs::path path = it->path();
-        std::string name = lowerCopy(path.filename().string());
+        std::wstring name = lowerCopy(path.filename().wstring());
 
-        if (name == "00000000.pky" || (name.size() > 4 && name.compare(name.size() - 4, 4, ".pky") == 0))
+        auto endsWith = [&](const wchar_t* suffix) {
+            size_t len = wcslen(suffix);
+            return name.size() > len && name.compare(name.size() - len, len, suffix) == 0;
+        };
+        if (name == L"00000000.pky" || endsWith(L".pky"))
             result.pky.push_back(path);
-        else if (name.size() > 4 && name.compare(name.size() - 4, 4, ".dky") == 0)
+        else if (endsWith(L".dky"))
             result.dky.push_back(path);
-        else if (name.size() > 4 && name.compare(name.size() - 4, 4, ".eky") == 0)
+        else if (endsWith(L".eky"))
             result.eky.push_back(path);
 
         if (isWannacryFile(path)) {
@@ -552,7 +642,7 @@ DecryptOutcome decryptFile(const fs::path& file, const RsaKey& key, const fs::pa
         return outcome;
     }
 
-    std::vector<std::vector<unsigned char>> keys = aesCandidates(key, header.keyBlob);
+    std::vector<AesCandidate> keys = aesCandidates(key, header.keyBlob);
     if (keys.empty()) {
         outcome.reason = "key blob rejected by this RSA key";
         return outcome;
@@ -563,11 +653,14 @@ DecryptOutcome decryptFile(const fs::path& file, const RsaKey& key, const fs::pa
         bool cbc = true;
         int score = 0;
         bool trailer = false;
+        bool verified = false;
+        bool padded = false;
         std::string kind;
     };
 
     std::vector<Choice> choices;
-    std::ifstream in(file, std::ios::binary);
+    std::ifstream in;
+    openRead(in, file);
     if (!in) {
         outcome.reason = "cannot open file";
         return outcome;
@@ -584,37 +677,77 @@ DecryptOutcome decryptFile(const fs::path& file, const RsaKey& key, const fs::pa
         head.resize((size_t)in.gcount());
     }
     if (header.ctLen > 4096) {
-        size_t want = (size_t)std::min<uint64_t>(header.ctLen, 4096);
-        tail.resize(want);
-        in.seekg((std::streamoff)(header.ctOffset + header.ctLen - want), std::ios::beg);
-        in.read((char*)tail.data(), (std::streamsize)want);
+        uint64_t want = std::min<uint64_t>(header.ctLen - 16, 4096);
+        want -= want % 16;
+        uint64_t start = header.ctLen - want;
+        tail.resize(want + 16);
+        in.seekg((std::streamoff)(header.ctOffset + start - 16), std::ios::beg);
+        in.read((char*)tail.data(), (std::streamsize)(want + 16));
         tail.resize((size_t)in.gcount());
     }
 
-    for (auto& aesKey : keys) {
+    auto paddingOk = [&](const std::vector<unsigned char>& candidateKey, bool cbc) -> bool {
+        if (header.ctLen < 16 || header.ctLen % 16 != 0)
+            return false;
+        size_t back = header.ctLen >= 32 ? 32 : 16;
+        std::vector<unsigned char> buf(back);
+        in.clear();
+        in.seekg((std::streamoff)(header.ctOffset + header.ctLen - back), std::ios::beg);
+        in.read((char*)buf.data(), (std::streamsize)back);
+        if ((size_t)in.gcount() != back)
+            return false;
+
+        unsigned char last[16];
+        unsigned char chain[16] = { 0 };
+        std::memcpy(last, buf.data() + back - 16, 16);
+        if (back == 32)
+            std::memcpy(chain, buf.data(), 16);
+
+        Aes128 aes;
+        aes.setKey(candidateKey.data());
+        unsigned char plain[16];
+        aes.decryptBlock(last, plain);
+        if (cbc) {
+            for (int i = 0; i < 16; i++)
+                plain[i] ^= chain[i];
+        }
+        unsigned char pad = plain[15];
+        if (pad < 1 || pad > 16)
+            return false;
+        for (int i = 0; i < pad; i++)
+            if (plain[15 - i] != pad)
+                return false;
+        return true;
+    };
+
+    for (auto& candidate : keys) {
         for (int mode = 0; mode < 2; mode++) {
             bool cbc = mode == 0;
             std::vector<unsigned char> probe = head;
-            decryptBlocks(aesKey, probe.data(), probe.size(), cbc);
+            decryptBlocks(candidate.key, probe.data(), probe.size(), cbc);
 
             std::string kind;
             bool trailerNeeded = false;
             int score = sniffScore(probe, kind, trailerNeeded);
-            if (score == 0)
+            if (score == 0 && !candidate.verified)
                 continue;
+            if (score == 0)
+                kind = "raw data";
 
             bool trailer = false;
-            if (trailerNeeded && !tail.empty()) {
-                std::vector<unsigned char> t = tail;
-                decryptBlocks(aesKey, t.data(), t.size(), cbc);
+            if (trailerNeeded && tail.size() > 16) {
+                std::vector<unsigned char> t(tail.begin() + 16, tail.end());
+                decryptBlocks(candidate.key, t.data(), t.size(), cbc, &tail[0]);
                 trailer = trailerMatches(t, kind);
             }
 
             Choice c;
-            c.aesKey = aesKey;
+            c.aesKey = candidate.key;
             c.cbc = cbc;
             c.score = score;
             c.trailer = trailer;
+            c.verified = candidate.verified;
+            c.padded = paddingOk(candidate.key, cbc);
             c.kind = kind;
             choices.push_back(c);
         }
@@ -628,24 +761,31 @@ DecryptOutcome decryptFile(const fs::path& file, const RsaKey& key, const fs::pa
     std::sort(choices.begin(), choices.end(), [](const Choice& a, const Choice& b) {
         if (a.trailer != b.trailer)
             return a.trailer;
-        return a.score > b.score;
+        if (a.padded != b.padded)
+            return a.padded;
+        if (a.verified != b.verified)
+            return a.verified;
+        if (a.score != b.score)
+            return a.score > b.score;
+        return a.cbc && !b.cbc;
     });
 
     Choice best = choices.front();
-    if (best.score < 70 && !force) {
+    if (best.score < 70 && !best.verified && !force) {
         outcome.reason = "plaintext not recognised, use --force to keep the raw output";
         outcome.score = best.score;
         outcome.kind = best.kind;
         return outcome;
     }
 
-    fs::path target = outRoot / relativeDir / originalName(file.filename().string());
+    fs::path target = outRoot / relativeDir / originalName(file.filename().wstring());
     std::error_code ec;
     fs::create_directories(target.parent_path(), ec);
 
     in.clear();
     in.seekg((std::streamoff)header.ctOffset, std::ios::beg);
-    std::ofstream out(target, std::ios::binary);
+    std::ofstream out;
+    openWrite(out, target);
     if (!out) {
         outcome.reason = "cannot create output file";
         return outcome;
@@ -688,10 +828,11 @@ DecryptOutcome decryptFile(const fs::path& file, const RsaKey& key, const fs::pa
     out.close();
 
     {
-        std::ifstream back(target, std::ios::binary);
+        std::ifstream back;
+        openRead(back, target);
         back.seekg(0, std::ios::end);
         std::streamoff size = back.tellg();
-        if (size > 16) {
+        if (size >= 16) {
             back.seekg(size - 16, std::ios::beg);
             unsigned char lastBlock[16];
             back.read((char*)lastBlock, 16);
@@ -714,6 +855,7 @@ DecryptOutcome decryptFile(const fs::path& file, const RsaKey& key, const fs::pa
     }
 
     outcome.ok = true;
+    outcome.partial = header.ctLen % 16 != 0;
     outcome.out = target;
     outcome.mode = best.cbc ? "AES-128-CBC" : "AES-128-ECB";
     outcome.kind = best.kind;
