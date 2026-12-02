@@ -1,0 +1,30 @@
+#include <winver.h>
+
+1 ICON "wannasmile.ico"
+
+1 VERSIONINFO
+FILEVERSION 2,1,0,0
+PRODUCTVERSION 2,1,0,0
+FILEOS VOS__WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "wannasmile"
+            VALUE "FileDescription", "Live RAM scanner for the WannaCry folder key"
+            VALUE "FileVersion", "2.1.0.0"
+            VALUE "InternalName", "wannasmile"
+            VALUE "OriginalFilename", "wannascan.exe"
+            VALUE "ProductName", "wannasmile"
+            VALUE "ProductVersion", "2.1.0.0"
+            VALUE "LegalCopyright", "MIT License"
+            VALUE "Comments", "Run it before the sample, for your own machine only"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

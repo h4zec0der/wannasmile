@@ -3,8 +3,8 @@
 1 ICON "wannasmile.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,0,0,0
-PRODUCTVERSION 1,0,0,0
+FILEVERSION 2,1,0,0
+PRODUCTVERSION 2,1,0,0
 FILEOS VOS__WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -14,11 +14,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "wannasmile"
             VALUE "FileDescription", "WannaCry (WanaCrypt0r 2.0) data recovery and cleanup"
-            VALUE "FileVersion", "1.0.1.0"
+            VALUE "FileVersion", "2.1.0.0"
             VALUE "InternalName", "wannasmile"
             VALUE "OriginalFilename", "wannasmile.exe"
             VALUE "ProductName", "wannasmile"
-            VALUE "ProductVersion", "1.0.1.0"
+            VALUE "ProductVersion", "2.1.0.0"
             VALUE "LegalCopyright", "MIT License"
             VALUE "Comments", "For your own machine and your own files only"
         END

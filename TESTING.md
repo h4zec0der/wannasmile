@@ -6,6 +6,23 @@
 2. **сразу после шифрования, ДО перезагрузки** — основной тест: восстановление ключа и расшифровка;
 3. **после зачистки** — проверка, что малварь убрана, а данные на месте.
 
+С версии 2.0.0 есть короткая проверка вместо длинной. На заражённой машине, до перезагрузки,
+хватит двух шагов:
+
+```cmd
+D:\test\wannasmile_x64.exe "D:\Docs"
+```
+
+и то же самое в окне, если удобнее тащить мышкой:
+
+```cmd
+D:\test\wannasmile_x64.exe --gui
+```
+
+Первое запускает перебор всех методов подряд, второе открывает окно со списком целей. В обоих
+случаях ждём папку `restored` с файлами и вопрос про зачистку, отвечаем `y`, если файлы на месте.
+Длинный план ниже остался для проверки отдельных режимов.
+
 Приватный ключ живёт в оперативной памяти заражённой машины. Перезагрузил VM — потерял
 возможность тестировать путь `--memdump`, поэтому порядок этапов важен.
 
@@ -329,3 +346,71 @@ python3 tools/matrix_test.py --keep               # оставить /tmp/wmx д
 Честная формулировка: «100 % без багов» гарантировать нельзя ни для какой программы.
 Проверено то, что в таблице выше, плюс ядро (`tools/selftest_core.cpp`, 32 и 64 бита) и
 демо-набор. Если на твоей VM поведение отличается — присылай вывод, это разбирается.
+
+---
+
+## 8. Сбор улик одной командой (cmd)
+
+Когда шифрование остановилось, копировать всё руками долго. В папке `tools` лежит
+`collect-case.bat`: чистый cmd, без PowerShell, работает на стоковой Windows 7.
+
+```cmd
+cd /d C:\tools
+collect-case.bat
+```
+
+или с другим путём:
+
+```cmd
+collect-case.bat D:\case
+```
+
+Скрипт ждёт, пока пропадут временные `*.WNCRYT`, ищет по всем локальным дискам ключи
+(`00000000.pky`, `.eky`, `.dky`), копирует зашифрованные файлы с сохранением структуры папок,
+складывает записки, `*.wnry` и список `TaskData`, снимает реестр, процессы, службы, сеть и
+теневые копии, считает SHA-256 каждого скопированного файла через `certutil`.
+
+Получается так:
+
+```
+C:\case\
+├── keys\      ключи, найденные на дисках, и список путей keys.txt
+├── files\     копии зашифрованных файлов, структура папок сохранена
+├── malware\   записки выкупа, *.wnry, листинг TaskData
+├── system\    reg-файлы, tasklist, sc query, ipconfig, vssadmin
+├── manifest.txt
+├── README.txt
+└── collect-log.txt
+```
+
+Ничего не удаляет и в сеть не ходит. Дальше папку переносишь на чистую машину и запускаешь
+`wannasmile_x86.exe C:\case\files --out C:\case\restored`.
+
+## 9. Memory dump without a ready key blob
+
+WannaCry destroys the private key in memory after writing `00000000.eky`, so a dump often has
+no usable key blob. Two checks cover the prime search.
+
+First check, the primes sit right next to the modulus. Take the p and q of the demo key, build
+a dump where the blob header is blanked out:
+
+    python3 - <<'PY'
+    n = 0x...
+    p = 0x...
+    q = 0x...
+    open("wiped.raw", "wb").write(b"\0" * 300000 + b"\0" * 16
+                                  + n.to_bytes(256, "little")
+                                  + p.to_bytes(128, "little")
+                                  + q.to_bytes(128, "little"))
+    PY
+
+    wannasmile_x64.exe case --memdump wiped.raw --out out
+
+Expected: `prime factors found, the key unwraps the files`, then every file opens.
+
+Second check, the wide sweep. Put the primes a few megabytes away from the modulus and rerun
+with `--prime-hunt`. Expected: the same result, after `searched ... % of the image` progress
+lines. A dump without the modulus prints `the modulus of the folder key does not appear in
+this image at all`, which means the snapshot was taken when the process was already gone.
+
+On a 400 MB image the sweep runs about a minute, on a 2 GB dump expect five to ten minutes.

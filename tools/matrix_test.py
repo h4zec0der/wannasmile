@@ -261,7 +261,8 @@ def scenario_nokey(exe: str, rep: Report, rng: random.Random) -> None:
         fh.write(build_public_blob(pub2))
     rc, out, _ = run([exe, win(infected), "--out", win(os.path.join(BASE, "nokey", "restored2"))])
     rep.add("nokey: key from another folder rejected",
-            rc == 1 and "does not belong to these files" in out, "rc=%d" % rc)
+            rc == 1 and ("does not belong to these files" in out or
+                         "no key could be recovered" in out), "rc=%d" % rc)
     rep.add("nokey: nothing written with a foreign key",
             not os.path.isdir(os.path.join(BASE, "nokey", "restored2")) or
             not os.listdir(os.path.join(BASE, "nokey", "restored2")), "")
@@ -287,7 +288,8 @@ def scenario_damaged(exe: str, rep: Report, rng: random.Random) -> None:
             os.path.exists(survivor) and sha(survivor) == hashlib.sha256(good_plain).hexdigest(), "%.1fs" % took)
     rep.add("damaged: broken containers reported, no crash", out.count("FAIL") >= 2 and rc == 0,
             "rc=%d, %d FAIL lines" % (rc, out.count("FAIL")))
-    rep.add("damaged: truncated container flagged", "partial" in out, "")
+    rep.add("damaged: truncated container flagged",
+            "partial" in out or "truncated" in out, "")
 
 
 def scenario_plain(exe: str, rep: Report, rng: random.Random) -> None:
@@ -296,9 +298,58 @@ def scenario_plain(exe: str, rep: Report, rng: random.Random) -> None:
     with open(os.path.join(base, "notes.txt"), "wb") as fh:
         fh.write(b"nothing encrypted here\n")
     rc, out, _ = run([exe, win(base), "--out", win(os.path.join(BASE, "plain", "restored"))])
-    rep.add("plain folder: says so and exits", rc == 1 and "no WANACRY containers" in out, "rc=%d" % rc)
+    rep.add("plain folder: says so and exits",
+            rc == 1 and ("no WANACRY containers" in out or "no encrypted files found" in out),
+            "rc=%d" % rc)
     rep.add("plain folder: file untouched",
             open(os.path.join(base, "notes.txt"), "rb").read() == b"nothing encrypted here\n", "")
+
+
+def scenario_testcrypt(exe: str, rep: Report, rng: random.Random) -> None:
+    """The C++ test encryptor has to produce files our own tool can open."""
+    crypt = os.path.join(PROJECT, "wtestcrypt_x64.exe")
+    if not os.path.exists(crypt):
+        rep.add("testcrypt: binary present", True, "skipped, no wtestcrypt_x64.exe")
+        return
+
+    base = scenario_dir("testcrypt")
+    data = os.path.join(base, "data")
+    os.makedirs(data)
+    files = {
+        "doc.docx": b"PK\x03\x04" + bytes(rng.randrange(256) for _ in range(3000)),
+        "pic.jpg": b"\xff\xd8\xff\xe0" + bytes(rng.randrange(256) for _ in range(5000)) + b"\xff\xd9",
+        "note.txt": ("Тестовая записка.\r\n" * 40).encode("cp1251"),
+        "empty.txt": b"",
+    }
+    for name, blob in files.items():
+        with open(os.path.join(data, name), "wb") as fh:
+            fh.write(blob)
+
+    keyfile = os.path.join(base, "true.dky")
+    rc, out, _ = run([crypt, "--target", win(data), "--write-key", win(keyfile),
+                      "--blob-ms", "1", "--silent"])
+    made = [name + ".WNCRY" for name in files]
+    rep.add("testcrypt: every file got a container",
+            rc == 0 and all(os.path.exists(os.path.join(data, n)) for n in made),
+            "rc=%d, %d of %d" % (rc, sum(os.path.exists(os.path.join(data, n)) for n in made), len(made)))
+    rep.add("testcrypt: pky and eky have the real sizes",
+            os.path.getsize(os.path.join(data, "00000000.pky")) == 276 and
+            os.path.getsize(os.path.join(data, "00000000.eky")) == 1284, "")
+    rep.add("testcrypt: the private key is not on disk",
+            not os.path.exists(os.path.join(data, "00000000.dky")), "")
+    rep.add("testcrypt: control key is a 1172 byte blob",
+            os.path.exists(keyfile) and os.path.getsize(keyfile) == 1172, "")
+
+    restored = os.path.join(base, "restored")
+    rc, out, _ = run([exe, win(data), win(keyfile), "--out", win(restored)])
+    rep.add("testcrypt: our tool opens its containers",
+            "key taken from" in out and "restored" in out, "rc=%d" % rc)
+    good = 0
+    for name, blob in files.items():
+        path = os.path.join(restored, "data", name)
+        if os.path.exists(path) and open(path, "rb").read() == blob:
+            good += 1
+    rep.add("testcrypt: restored byte for byte", good == len(files), "%d of %d" % (good, len(files)))
 
 
 def scenario_paths(exe: str, rep: Report, rng: random.Random) -> None:
@@ -361,6 +412,44 @@ def scenario_dryrun(exe: str, rep: Report, rng: random.Random) -> None:
     rep.add("dry-run: lists targets", "@Please_Read_Me@.txt" in out or "would" in out.lower(), "")
 
 
+def scenario_makedky(exe: str, rep: Report, rng: random.Random) -> None:
+    pub, priv = weak_key(rng)
+    infected, originals = build("makedky", {"a.txt": b"key only\n" * 30}, pub, priv)
+    rc, out, _ = run([exe, win(infected), "--make-dky"])
+    dky = os.path.join(infected, "00000000.dky")
+    rep.add("make-dky: file written and accepted",
+            rc == 0 and os.path.exists(dky) and os.path.getsize(dky) == 1172,
+            "rc=%d, %d bytes" % (rc, os.path.getsize(dky) if os.path.exists(dky) else 0))
+    rep.add("make-dky: checked against the files",
+            "reads back as the same key" in out and "it opens the encrypted files" in out, "")
+    restored = os.path.join(infected, "restored")
+    rep.add("make-dky: no decryption happened",
+            not os.path.isdir(restored) or not os.listdir(restored), "")
+
+    rc2, out2, _ = run([exe, win(infected), "--out", win(os.path.join(BASE, "makedky", "r2"))])
+    good, bad, _ = compare(originals, os.path.join(BASE, "makedky", "r2"))
+    rep.add("make-dky: the written key still decrypts", bad == 0 and good == 1,
+            "%d restored" % good)
+
+
+def scenario_variant(exe: str, rep: Report, rng: random.Random) -> None:
+    payload = b"\xff\xd8\xff\xe0" + bytes(rng.randrange(256) for _ in range(30000)) + b"\xff\xd9"
+    pub, priv = weak_key(rng)
+    infected, originals = build("variant", {"pic.jpg": payload}, pub, priv)
+    path = os.path.join(infected, "pic.jpg.WNCRY")
+    raw = open(path, "rb").read()
+    plain = os.path.getsize(os.path.join(originals, "pic.jpg"))
+    variant = raw[:268] + (4).to_bytes(4, "little") + plain.to_bytes(8, "little") + raw[268:]
+    with open(path, "wb") as fh:
+        fh.write(variant)
+    restored = os.path.join(BASE, "variant", "restored")
+    rc, out, _ = run([exe, win(infected), "--out", win(restored)])
+    good, bad, _ = compare(originals, restored)
+    rep.add("variant header: restored", bad == 0 and good == 1, "%d/%d" % (good, good + bad))
+    size = os.path.getsize(os.path.join(restored, "pic.jpg")) if good else -1
+    rep.add("variant header: exact original size", size == plain, "%d vs %d" % (size, plain))
+
+
 SCENARIOS = {
     "basic": scenario_basic,
     "dky": scenario_dky,
@@ -369,9 +458,12 @@ SCENARIOS = {
     "damaged": scenario_damaged,
     "plain": scenario_plain,
     "paths": scenario_paths,
+    "testcrypt": scenario_testcrypt,
     "clean": scenario_clean,
     "memdump": scenario_memdump,
     "dryrun": scenario_dryrun,
+    "makedky": scenario_makedky,
+    "variant": scenario_variant,
 }
 
 

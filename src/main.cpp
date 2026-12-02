@@ -6,16 +6,39 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <vector>
 
 #include "bigint.h"
+#include "clean.h"
+#include "gui.h"
+#include "smart.h"
+#include "grab.h"
+#include "procdump.h"
 #include "recover.h"
 
 namespace fs = std::filesystem;
 
-static const wchar_t* kVersion = L"wannasmile 1.0.1";
+static void out(const std::wstring& text);
+static void line(const std::wstring& text);
+
+
+static bool askYes(const std::wstring& question)
+{
+    out(question + L" [y/N] ");
+    std::wstring answer;
+    std::getline(std::wcin, answer);
+    return !answer.empty() && (answer[0] == L'y' || answer[0] == L'Y');
+}
+
+static void cleanLog(const std::wstring& text)
+{
+    line(text);
+}
+
+static const wchar_t* kVersion = L"wannasmile 2.1.0";
 
 static void out(const std::wstring& text)
 {
@@ -28,6 +51,7 @@ static void out(const std::wstring& text)
     if (need > 0)
         WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), utf8.data(), need, nullptr, nullptr);
     std::fwrite(utf8.data(), 1, utf8.size(), stdout);
+    std::fflush(stdout);
 }
 
 static void line(const std::wstring& text = L"")
@@ -35,306 +59,11 @@ static void line(const std::wstring& text = L"")
     out(text + L"\n");
 }
 
-static std::vector<std::wstring> kProcessNames = {
-    L"@wanadecryptor@.exe", L"tasksche.exe",
-    L"taskdl.exe", L"taskse.exe", L"wcry.exe", L"mssecsvc.exe"
-};
-
-static std::vector<std::wstring> kFileNames = {
-    L"@wanadecryptor@.exe", L"@wanadecryptor@.exe.lnk",
-    L"@wanadecryptor@.bmp", L"@please_read_me@.txt",
-    L"tasksche.exe", L"taskdl.exe", L"taskse.exe", L"taskhsvc.exe",
-    L"tor.exe", L"wcry.exe", L"mssecsvc.exe", L"00000000.res", L"qeriuwjhrf"
-};
-
-static std::vector<std::wstring> kRunMarkers = {
-    L"tasksche", L"taskse", L"taskdl", L"mssecsvc", L"wanacry", L"wcry",
-    L"@wana", L"taskhsvc"
-};
-
 static std::wstring lower(std::wstring s)
 {
     for (wchar_t& c : s)
         c = (wchar_t)towlower(c);
     return s;
-}
-
-static bool sameName(const std::wstring& a, const std::wstring& b)
-{
-    return lower(a) == lower(b);
-}
-
-static bool askYes(const std::wstring& question)
-{
-    out(question + L" [y/N] ");
-    std::string answer;
-    if (!std::getline(std::cin, answer))
-        return false;
-    return !answer.empty() && (answer[0] == 'y' || answer[0] == 'Y');
-}
-
-static int killProcesses(bool apply)
-{
-    DWORD ids[1024];
-    DWORD needed = 0;
-    if (!EnumProcesses(ids, sizeof(ids), &needed))
-        return 0;
-    DWORD count = needed / sizeof(DWORD);
-    int killed = 0;
-
-    for (DWORD i = 0; i < count; i++) {
-        if (!ids[i] || ids[i] == GetCurrentProcessId())
-            continue;
-        HANDLE proc = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_TERMINATE,
-                                  FALSE, ids[i]);
-        if (!proc)
-            continue;
-        wchar_t path[MAX_PATH] = { 0 };
-        if (GetModuleFileNameExW(proc, nullptr, path, MAX_PATH)) {
-            std::wstring full = path;
-            std::wstring name = fs::path(full).filename().wstring();
-            bool match = false;
-            for (const std::wstring& bad : kProcessNames) {
-                if (sameName(name, bad))
-                    match = true;
-            }
-            if (sameName(name, L"tor.exe") || sameName(name, L"taskhsvc.exe"))
-                match = lower(full).find(L"taskdata") != std::wstring::npos;
-            if (match) {
-                out(L"  process   " + full + L" (pid " + std::to_wstring(ids[i]) + L")\n");
-                if (apply && TerminateProcess(proc, 1))
-                    killed++;
-            }
-        }
-        CloseHandle(proc);
-    }
-    return killed;
-}
-
-static int cleanServices(bool apply)
-{
-    static const wchar_t* names[] = { L"mssecsvc2.0", L"Microsoft Security Center (2.0) Service" };
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
-    if (!scm)
-        return 0;
-    int removed = 0;
-    for (const wchar_t* name : names) {
-        SC_HANDLE svc = OpenServiceW(scm, name, SERVICE_STOP | DELETE | SERVICE_QUERY_STATUS);
-        if (!svc)
-            continue;
-        out(std::wstring(L"  service   ") + name + L"\n");
-        if (apply) {
-            SERVICE_STATUS status;
-            ControlService(svc, SERVICE_CONTROL_STOP, &status);
-            if (DeleteService(svc))
-                removed++;
-        }
-        CloseServiceHandle(svc);
-    }
-    CloseServiceHandle(scm);
-    return removed;
-}
-
-static void deleteKeyTree(HKEY root, const std::wstring& sub, bool apply, int& removed)
-{
-    HKEY key;
-    if (RegOpenKeyExW(root, sub.c_str(), 0, KEY_READ | KEY_WRITE, &key) != ERROR_SUCCESS)
-        return;
-
-    std::vector<std::wstring> children;
-    wchar_t name[512];
-    DWORD index = 0;
-    for (;;) {
-        DWORD size = 512;
-        if (RegEnumKeyExW(key, index, name, &size, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
-            break;
-        children.push_back(name);
-        index++;
-    }
-    RegCloseKey(key);
-
-    for (const std::wstring& child : children)
-        deleteKeyTree(root, sub + L"\\" + child, apply, removed);
-
-    if (apply) {
-        if (RegDeleteKeyW(root, sub.c_str()) == ERROR_SUCCESS)
-            removed++;
-    } else {
-        removed++;
-    }
-}
-
-static int cleanRegistry(bool apply)
-{
-    int found = 0;
-    const wchar_t* keys[] = {
-        L"Software\\WanaCrypt0r",
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
-    };
-    HKEY roots[] = { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE };
-
-    for (int r = 0; r < 2; r++) {
-        for (const wchar_t* sub : keys) {
-            bool isRunKey = std::wstring(sub).find(L"Run") != std::wstring::npos;
-            if (!isRunKey) {
-                HKEY test;
-                if (RegOpenKeyExW(roots[r], sub, 0, KEY_READ, &test) != ERROR_SUCCESS)
-                    continue;
-                RegCloseKey(test);
-                out(std::wstring(L"  registry  ") + sub + L"\n");
-                deleteKeyTree(roots[r], sub, apply, found);
-                continue;
-            }
-
-            HKEY key;
-            if (RegOpenKeyExW(roots[r], sub, 0, KEY_READ | KEY_WRITE, &key) != ERROR_SUCCESS)
-                continue;
-
-            std::vector<std::wstring> victims;
-            DWORD index = 0;
-            for (;;) {
-                wchar_t name[512];
-                DWORD nameSize = 512;
-                BYTE data[2048];
-                DWORD dataSize = sizeof(data);
-                DWORD type = 0;
-                LONG rc = RegEnumValueW(key, index, name, &nameSize, nullptr, &type, data, &dataSize);
-                if (rc == ERROR_NO_MORE_ITEMS)
-                    break;
-                if (rc != ERROR_SUCCESS) {
-                    index++;
-                    continue;
-                }
-                std::wstring text;
-                if (type == REG_SZ || type == REG_EXPAND_SZ)
-                    text = (const wchar_t*)data;
-                std::wstring low = lower(text);
-                for (const std::wstring& marker : kRunMarkers) {
-                    if (low.find(marker) != std::wstring::npos) {
-                        out(L"  registry  " + std::wstring(sub) + L"\\" + name + L"\n");
-                        victims.push_back(name);
-                        found++;
-                        break;
-                    }
-                }
-                index++;
-            }
-            for (const std::wstring& victim : victims) {
-                if (apply)
-                    RegDeleteValueW(key, victim.c_str());
-            }
-            RegCloseKey(key);
-        }
-    }
-
-    if (apply) {
-        HKEY desktop;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", 0, KEY_READ | KEY_WRITE, &desktop) == ERROR_SUCCESS) {
-            RegDeleteValueW(desktop, L"Wallpaper");
-            RegDeleteValueW(desktop, L"TileWallpaper");
-            RegDeleteValueW(desktop, L"WallpaperStyle");
-            RegCloseKey(desktop);
-        }
-    }
-    return found;
-}
-
-static int cleanFiles(const fs::path& root, bool apply)
-{
-    std::error_code ec;
-    if (!fs::is_directory(root, ec))
-        return 0;
-
-    std::vector<fs::path> files;
-    std::vector<fs::path> dirs;
-
-    fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec);
-    fs::recursive_directory_iterator end;
-    for (; it != end; it.increment(ec)) {
-        if (ec)
-            break;
-        std::error_code fec;
-        fs::path path = it->path();
-        if (it->is_directory(fec)) {
-            if (sameName(path.filename().wstring(), L"TaskData"))
-                dirs.push_back(path);
-            continue;
-        }
-        if (!it->is_regular_file(fec))
-            continue;
-
-        std::wstring name = lower(path.filename().wstring());
-        bool hit = false;
-        for (const std::wstring& bad : kFileNames)
-            if (name == bad)
-                hit = true;
-        if (!hit && name.size() > 5 && name.compare(name.size() - 5, 5, L".wnry") == 0)
-            hit = true;
-
-        if (hit) {
-            out(L"  file      " + path.wstring() + L"\n");
-            files.push_back(path);
-        }
-    }
-
-    for (const fs::path& d : dirs)
-        out(L"  folder    " + d.wstring() + L"\n");
-
-    if (!apply)
-        return (int)(files.size() + dirs.size());
-
-    int removed = 0;
-    for (const fs::path& f : files) {
-        SetFileAttributesW(f.c_str(), FILE_ATTRIBUTE_NORMAL);
-        std::error_code rec;
-        if (fs::remove(f, rec))
-            removed++;
-    }
-    for (const fs::path& d : dirs) {
-        std::error_code rec;
-        removed += (int)fs::remove_all(d, rec);
-    }
-
-    wchar_t windir[MAX_PATH] = { 0 };
-    GetWindowsDirectoryW(windir, MAX_PATH);
-    const wchar_t* leftovers[] = { L"mssecsvc.exe", L"tasksche.exe", L"qeriuwjhrf" };
-    for (const wchar_t* name : leftovers) {
-        fs::path p = fs::path(windir) / name;
-        std::error_code rec;
-        if (fs::exists(p, rec)) {
-            out(L"  file      " + p.wstring() + L"\n");
-            SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
-            if (fs::remove(p, rec))
-                removed++;
-        }
-    }
-    return removed;
-}
-
-static void restoreWallpaper()
-{
-    SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, nullptr, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
-}
-
-static void runCleanup(const fs::path& root, bool apply)
-{
-    line(apply ? L"\nRemoving malware artifacts:" : L"\nMalware artifacts that would be removed:");
-    int processes = killProcesses(apply);
-    int services = cleanServices(apply);
-    int registry = cleanRegistry(apply);
-    int files = cleanFiles(root, apply);
-    if (apply)
-        restoreWallpaper();
-
-    line(L"");
-    line(std::wstring(apply ? L"Removed: " : L"Found: ") +
-         std::to_wstring(processes) + L" process(es), " +
-         std::to_wstring(services) + L" service(s), " +
-         std::to_wstring(registry) + L" registry entry(ies), " +
-         std::to_wstring(files) + L" file(s)");
-    if (apply)
-        line(L"Desktop wallpaper reset. Reboot is recommended after cleanup.");
 }
 
 static void scanShallow(const fs::path& dir, ScanResult& into)
@@ -374,7 +103,20 @@ static void reportFermatProgress(uint64_t done, uint64_t total)
     out(std::wstring(line) + L"\n");
 }
 
-static bool recoverKey(const ScanResult& scan, const std::string& memdumpPath, uint64_t maxIter, RsaKey& key)
+static void huntProgress(uint64_t done, uint64_t total)
+{
+    if (!total)
+        return;
+    static unsigned last = 0;
+    unsigned pct = (unsigned)(done * 100 / total);
+    if (pct == last || pct % 5)
+        return;
+    last = pct;
+    line(L"    searched " + std::to_wstring(pct) + L" % of the image");
+}
+
+static bool recoverKey(const ScanResult& scan, const std::string& memdumpPath, uint64_t maxIter,
+                       bool anyKey, bool primeHunt, RsaKey& key)
 {
     for (const fs::path& dky : scan.dky) {
         std::ifstream in;
@@ -397,22 +139,95 @@ static bool recoverKey(const ScanResult& scan, const std::string& memdumpPath, u
     if (!memdumpPath.empty()) {
         line(L"[*] scanning memory image for a private key blob");
         Big want;
+        Big wantE(65537);
         bool haveWant = false;
         if (!scan.pky.empty()) {
             std::ifstream in;
             openRead(in, scan.pky.front());
             std::vector<unsigned char> blob((std::istreambuf_iterator<char>(in)),
                                            std::istreambuf_iterator<char>());
-            Big e;
-            haveWant = parsePublicBlob(blob, want, e);
+            haveWant = parsePublicBlob(blob, want, wantE);
         }
         std::string where;
-        if (carvePrivateKey(memdumpPath, haveWant ? &want : nullptr, key, where)) {
+        CarveInfo info;
+        const std::vector<fs::path>* probe = scan.encrypted.empty() ? nullptr : &scan.encrypted;
+        if (carvePrivateKey(memdumpPath, probe ? nullptr : (haveWant ? &want : nullptr), key, where,
+                            &info, probe)) {
             key.source = where;
-            line(L"[+] private key carved from memory image");
+            if (probe)
+                line(L"[+] private key carved from memory image, it unwraps the files");
+            else
+                line(L"[+] private key carved from memory image");
             return true;
         }
+
         line(L"[-] no usable key in the memory image");
+        std::wstring size;
+        if (info.bytes >= 1024 * 1024)
+            size = std::to_wstring(info.bytes / (1024 * 1024)) + L" MiB";
+        else
+            size = std::to_wstring(info.bytes / 1024) + L" KiB";
+        line(L"    image: " + size + L", " +
+             std::to_wstring(info.markers) + L" RSA2 markers, " + std::to_wstring(info.parsed) +
+             L" parseable blobs, " + std::to_wstring(info.valid) + L" valid keys");
+        if (info.markers == 0) {
+            line(L"    this does not look like a Windows memory image at all");
+            line(L"    check that the file is the .vmem taken after the infection");
+        } else if (info.foreign > 0 && probe) {
+            line(L"    " + std::to_wstring(info.valid) +
+                 L" valid key(s) in the image, but none of them unwraps the key blob of these files");
+            line(L"    so either the image was taken on another machine or the files came from elsewhere");
+            std::wstring seed(info.foreignN.begin(), info.foreignN.end());
+            if (seed.size() > 24)
+                seed = seed.substr(0, 24) + L"...";
+            line(L"    first unrelated key at " +
+                 std::wstring(info.foreignAt.begin(), info.foreignAt.end()) + L", n = " + seed);
+        } else if (info.foreign > 0) {
+            std::wstring seed(info.foreignN.begin(), info.foreignN.end());
+            if (seed.size() > 24)
+                seed = seed.substr(0, 24) + L"...";
+            line(L"    a valid private key was found at " +
+                 std::wstring(info.foreignAt.begin(), info.foreignAt.end()) +
+                 L" but it belongs to another modulus (n = " + seed + L")");
+            line(L"    00000000.pky in this folder is a different key, so it was skipped");
+            if (!anyKey)
+                line(L"    rerun with --any-key to use the key from the image anyway");
+        } else if (info.valid == 0) {
+            line(L"    key blobs are present but none of them is a usable private key");
+            line(L"    the ransomware process was probably gone when the image was taken");
+        }
+
+        if (haveWant) {
+            line(L"[*] looking for the prime factors of the folder key in the image");
+            HuntInfo hunt;
+            std::string at;
+            if (huntPrimes(memdumpPath, want, wantE, probe, key, at, &hunt, primeHunt,
+                           huntProgress)) {
+                key.source = at;
+                line(L"[+] prime factors found, the key unwraps the files");
+                return true;
+            }
+            if (hunt.hits == 0) {
+                line(L"    the modulus of the folder key does not appear in this image at all");
+                line(L"    the ransomware process was not running when the image was taken");
+                line(L"    take the snapshot while it is still encrypting, then run this again");
+            } else {
+                line(L"    the modulus appears " + std::to_wstring(hunt.hits) +
+                     L" time(s), for example " + std::wstring(hunt.firstHit.begin(), hunt.firstHit.end()));
+                line(L"    but its primes are not around it, so they were already wiped");
+                if (!primeHunt)
+                    line(L"    rerun with --prime-hunt to sweep the whole image (takes minutes)");
+            }
+        }
+
+        if (anyKey && info.valid > 0) {
+            std::string retry;
+            if (carvePrivateKey(memdumpPath, nullptr, key, retry, nullptr, nullptr)) {
+                key.source = retry + " (foreign modulus, forced)";
+                line(L"[+] taking the private key from the image without matching the folder key");
+                return true;
+            }
+        }
     }
 
     for (const fs::path& pky : scan.pky) {
@@ -453,6 +268,21 @@ static bool recoverKey(const ScanResult& scan, const std::string& memdumpPath, u
     return false;
 }
 
+static void dumpTick(unsigned seconds)
+{
+    if (seconds % 5)
+        return;
+    line(L"    waiting for the process, " + std::to_wstring(seconds) + L" s");
+}
+
+static void grabTick(unsigned pass, uint64_t bytes)
+{
+    if (pass == 0 || pass % 20)
+        return;
+    line(L"    pass " + std::to_wstring(pass) + L", captured " +
+         std::to_wstring(bytes / 1024) + L" KiB");
+}
+
 static void printBanner()
 {
     line(L"");
@@ -473,9 +303,24 @@ static void usage()
     line(L"    --dry-run          only list what cleanup would delete");
     line(L"    --force            keep output even if the file type is not recognised");
     line(L"    --max-iter <n>     Fermat iteration limit (default 4000000)");
+    line(L"    --write-dky        save the recovered key as 00000000.dky for the decryptor UI");
+    line(L"    --make-dky         only build and check 00000000.dky, no decryption");
+    line(L"    --any-key          accept a memory key that does not match 00000000.pky");
+    line(L"    --prime-hunt       search the whole image for the primes, slow but thorough");
+    line(L"    --dump-process <names>  wait for those processes and write their memory, comma separated");
+    line(L"    --delay <sec>      how long to wait after the process starts (default 10)");
+    line(L"    --dump-out <file>  where to write the process memory");
+    line(L"    --grab             watch the process and save the moment its key appears");
+    line(L"    --grab-key <folder>  only that key, the folder with 00000000.pky");
+    line(L"    --process <name>   limit --grab to that process, otherwise all are watched");
+    line(L"    --span <sec>       keep watching this long after the first hit (default 30)");
+    line(L"    --gui              open the window with drag and drop");
+    line(L"    --budget <sec>     time limit for the automatic search (default 900)");
     line(L"    --help");
     line(L"");
     line(L"  tip: you can drag a folder or a .WNCRY file onto the exe");
+    line(L"  tip: a key captured by wannascan goes in as a second argument:");
+    line(L"       wannasmile.exe <folder> key.bin --make-dky");
     line(L"");
 }
 
@@ -487,6 +332,20 @@ int wmain(int argc, wchar_t** argv)
     fs::path root;
     fs::path outDir;
     std::string memdump;
+    std::vector<fs::path> targets;
+    bool guiMode = false;
+    unsigned budget = 900;
+    std::vector<std::wstring> dumpNames;
+    fs::path grabKeyPath;
+    bool grabMode = false;
+    unsigned grabSpan = 30;
+    fs::path dumpOut;
+    unsigned dumpDelay = 10;
+    bool anyKey = false;
+    bool primeHunt = false;
+    bool writeDky = false;
+    bool makeDky = false;
+    bool sawMaxIter = false;
     bool clean = false;
     bool dryRun = false;
     bool force = false;
@@ -497,6 +356,12 @@ int wmain(int argc, wchar_t** argv)
         if (arg == L"--help" || arg == L"-h") {
             usage();
             return 0;
+        } else if (arg == L"--make-dky") {
+            makeDky = true;
+        } else if (arg == L"--gui") {
+            guiMode = true;
+        } else if (arg == L"--budget" && i + 1 < argc) {
+            budget = (unsigned)_wtoi(argv[++i]);
         } else if (arg == L"--clean") {
             clean = true;
         } else if (arg == L"--dry-run") {
@@ -508,11 +373,139 @@ int wmain(int argc, wchar_t** argv)
         } else if (arg == L"--memdump" && i + 1 < argc) {
             std::wstring p = argv[++i];
             memdump.assign(p.begin(), p.end());
+        } else if (arg == L"--any-key") {
+            anyKey = true;
+        } else if (arg == L"--prime-hunt") {
+            primeHunt = true;
+        } else if (arg == L"--write-dky") {
+            writeDky = true;
+        } else if (arg == L"--dump-process" && i + 1 < argc) {
+            std::wstring list = argv[++i];
+            std::wstring cur;
+            for (size_t k = 0; k <= list.size(); k++) {
+                wchar_t ch = k < list.size() ? list[k] : L',';
+                if (ch == L',' || ch == L';' || ch == L' ') {
+                    if (!cur.empty())
+                        dumpNames.push_back(cur);
+                    cur.clear();
+                } else {
+                    cur.push_back(ch);
+                }
+            }
+        } else if (arg == L"--grab") {
+            grabMode = true;
+        } else if (arg == L"--grab-key" && i + 1 < argc) {
+            grabKeyPath = argv[++i];
+            grabMode = true;
+        } else if (arg == L"--process" && i + 1 < argc) {
+            std::wstring one = argv[++i];
+            if (!one.empty())
+                dumpNames.push_back(one);
+        } else if (arg == L"--span" && i + 1 < argc) {
+            grabSpan = (unsigned)_wtoi(argv[++i]);
+        } else if (arg == L"--dump-out" && i + 1 < argc) {
+            dumpOut = argv[++i];
+        } else if (arg == L"--delay" && i + 1 < argc) {
+            dumpDelay = (unsigned)_wtoi(argv[++i]);
         } else if (arg == L"--max-iter" && i + 1 < argc) {
             maxIter = _wcstoui64(argv[++i], nullptr, 10);
-        } else if (root.empty()) {
-            root = arg;
+            sawMaxIter = true;
+        } else {
+            if (root.empty())
+                root = arg;
+            targets.push_back(arg);
         }
+    }
+
+    if (grabMode) {
+        if (dumpOut.empty())
+            dumpOut = L"grabbed-memory.bin";
+
+        Big want;
+        Big wantE(65537);
+        if (!grabKeyPath.empty()) {
+            fs::path pkyFile = grabKeyPath;
+            std::error_code gec;
+            if (fs::is_directory(grabKeyPath, gec)) {
+                ScanResult found = scanTree(grabKeyPath);
+                if (!found.pky.empty())
+                    pkyFile = found.pky.front();
+            }
+            if (fs::is_regular_file(pkyFile, gec)) {
+                std::ifstream in;
+                openRead(in, pkyFile);
+                std::vector<unsigned char> blob((std::istreambuf_iterator<char>(in)),
+                                               std::istreambuf_iterator<char>());
+                if (parsePublicBlob(blob, want, wantE))
+                    line(L"[*] key to look for: " + std::to_wstring(want.bitLength()) + L" bits  (" +
+                         pkyFile.wstring() + L")");
+            }
+        }
+        if (want.isZero())
+            line(L"[*] no key file given, any private key blob will be captured");
+
+        if (dumpNames.empty())
+            line(L"[*] watching every process that is not a core system one, run the ransomware now");
+        else
+            line(L"[*] watching " + dumpNames.front() + L", run the ransomware now");
+
+        uint64_t written = 0;
+        unsigned passes = 0;
+        std::vector<GrabHit> hits;
+        std::wstring error;
+        if (!grabMemory(dumpNames, want, dumpDelay, dumpOut, grabSpan, written, passes, hits, error,
+                        grabTick)) {
+            line(L"[-] " + error);
+            return 3;
+        }
+
+        line(L"");
+        line(L"[+] captured " + std::to_wstring(written / 1024) + L" KiB in " +
+             std::to_wstring(passes) + L" passes");
+        for (const GrabHit& hit : hits)
+            line(L"    from " + hit.label + L", " + std::to_wstring(hit.bytes / 1024) + L" KiB");
+        line(L"[+] written to " + fs::absolute(dumpOut).wstring());
+        line(L"");
+        line(L"    now check it with:");
+        line(L"    wannasmile.exe <folder> --memdump \"" + fs::absolute(dumpOut).wstring() +
+             L"\" --out <folder>\\restored");
+        return 0;
+    }
+
+    if (!dumpNames.empty()) {
+        if (dumpOut.empty())
+            dumpOut = L"process-memory.dmp";
+        std::wstring list;
+        for (size_t i = 0; i < dumpNames.size(); i++) {
+            if (i)
+                list += L", ";
+            list += dumpNames[i];
+        }
+        line(L"[*] waiting for " + list + L", run the ransomware now");
+
+        std::vector<DumpResult> results;
+        std::wstring error;
+        if (!dumpProcesses(dumpNames, dumpDelay, dumpOut, results, error, dumpTick)) {
+            line(L"[-] " + error);
+            return 3;
+        }
+
+        line(L"");
+        for (const DumpResult& r : results)
+            line(L"[+] " + r.name + L": " + fs::absolute(r.file).wstring() + L", " +
+                 std::to_wstring(r.bytes / (1024 * 1024)) + L" MiB");
+        line(L"");
+        line(L"    copy the files to the host and check them with:");
+        for (const DumpResult& r : results)
+            line(L"    wannasmile.exe <folder> --memdump \"" + fs::absolute(r.file).wstring() +
+                 L"\" --out <folder>\\restored");
+        return 0;
+    }
+
+    if (guiMode) {
+        if (HWND console = GetConsoleWindow())
+            ShowWindow(console, SW_HIDE);
+        return runGui(GetModuleHandleW(nullptr), targets);
     }
 
     if (root.empty()) {
@@ -527,6 +520,47 @@ int wmain(int argc, wchar_t** argv)
         if (!root.empty() && root.wstring().size() >= 2 && root.wstring().front() == L'"' &&
             root.wstring().back() == L'"')
             root = root.wstring().substr(1, root.wstring().size() - 2);
+    }
+
+    bool legacy = !memdump.empty() || grabMode || !dumpNames.empty() || !dumpOut.empty() ||
+                  primeHunt || anyKey || writeDky || sawMaxIter;
+
+    if (!legacy) {
+        if (targets.empty() && !root.empty())
+            targets.push_back(root);
+
+        SmartOptions options;
+        options.dkyOnly = makeDky;
+        options.cleanAfter = clean && !dryRun && !makeDky;
+        options.force = force;
+        options.budgetSeconds = budget;
+        if (!outDir.empty())
+            options.outDir = outDir;
+
+        SmartReport report = runSmart(targets, options, cleanLog);
+
+        std::error_code sec;
+        fs::path cleanRoot = targets.empty() ? root : targets.front();
+        if (!fs::is_directory(cleanRoot, sec))
+            cleanRoot = cleanRoot.parent_path();
+
+        if (clean && dryRun) {
+            line(L"");
+            runCleanup(cleanRoot, false, cleanLog);
+        } else if (report.decrypted > 0 && !clean) {
+            line(L"");
+            if (askYes(L"Remove the malware from this machine now?"))
+                runCleanup(cleanRoot, true, cleanLog);
+        }
+
+        line(L"");
+        line(L"[*] " + report.headline);
+        for (const std::wstring& note : report.advice)
+            line(L"    " + note);
+        line(L"");
+        if (report.decrypted > 0 || (makeDky && report.keyFound))
+            return 0;
+        return 1;
     }
 
     std::error_code ec;
@@ -574,15 +608,29 @@ int wmain(int argc, wchar_t** argv)
     if (scan.encrypted.empty()) {
         line(L"[!] no WANACRY containers found in this folder");
         if (clean) {
-            runCleanup(root, !dryRun);
+            runCleanup(root, !dryRun, cleanLog);
         } else if (askYes(L"Search the whole folder for leftover malware artifacts?")) {
-            runCleanup(root, !dryRun);
+            runCleanup(root, !dryRun, cleanLog);
         }
         return 1;
     }
 
     RsaKey key;
-    bool haveKey = recoverKey(scan, memdump, maxIter, key);
+    bool haveKey = recoverKey(scan, memdump, maxIter, anyKey, primeHunt, key);
+    if (haveKey && writeDky && !scan.pky.empty()) {
+        std::vector<unsigned char> blob;
+        if (serializePrivateBlob(key, blob)) {
+            fs::path dky = scan.pky.front();
+            dky.replace_extension(L".dky");
+            std::ofstream out;
+            openWrite(out, dky);
+            out.write((const char*)blob.data(), (std::streamsize)blob.size());
+            out.close();
+            line(L"[+] " + dky.wstring() + L" written, the original decryptor will take it");
+        } else {
+            line(L"[!] the recovered key could not be written as a key blob");
+        }
+    }
     if (!haveKey) {
         line(L"");
         line(L"[!] no key could be recovered from this machine.");
@@ -591,7 +639,7 @@ int wmain(int argc, wchar_t** argv)
         line(L"    - look for 00000000.dky in shadow copies, pagefile.sys, hiberfil.sys");
         line(L"    - keys created by Windows 8 and newer cannot be recovered at all");
         if (askYes(L"Remove the malware anyway?")) {
-            runCleanup(root, !dryRun);
+            runCleanup(root, !dryRun, cleanLog);
         }
         return 1;
     }
@@ -629,9 +677,9 @@ int wmain(int argc, wchar_t** argv)
          std::to_wstring(restoredBytes / 1024) + L" KiB written to " + outDir.wstring());
 
     if (clean) {
-        runCleanup(root, !dryRun);
+        runCleanup(root, !dryRun, cleanLog);
     } else if (askYes(L"\nRemove the ransomware from this machine now?")) {
-        runCleanup(root, !dryRun);
+        runCleanup(root, !dryRun, cleanLog);
     } else {
         line(L"\nCleanup skipped. Run again with --clean to remove the malware.");
     }
